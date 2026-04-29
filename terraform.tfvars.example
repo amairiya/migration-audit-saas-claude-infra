@@ -1,0 +1,53 @@
+###############################################################################
+# terraform.tfvars.example — Copiez ce fichier en terraform.tfvars
+# et remplissez vos vraies valeurs
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#   vim terraform.tfvars
+###############################################################################
+
+# ── AWS ───────────────────────────────────────────────────────────────────────
+aws_region  = "ca-central-1"
+environment = "test"
+owner_email = "devops@nimbusscan.io"
+
+# ── Réseau ────────────────────────────────────────────────────────────────────
+# Restreindre à votre IP : "x.x.x.x/32"
+allowed_ssh_cidrs      = ["0.0.0.0/0"]
+allowed_app_cidrs      = ["0.0.0.0/0"]
+allowed_keycloak_cidrs = ["0.0.0.0/0"]
+
+# ── Instance EC2 ──────────────────────────────────────────────────────────────
+instance_type       = "t3a.xlarge"  # 4 vCPU / 16 GB — 2 scans Prowler concurrents
+root_volume_size_gb = 80
+# key_pair_name = ""  # Laisser vide → clé RSA générée automatiquement
+
+# ── GitHub — Repo privé NimbusScan ───────────────────────────────────────────
+github_repo_url = "https://github.com/amairiya/migration-audit-saas-claude.git"
+github_branch   = "main"
+app_deploy_dir  = "/opt/nimbusscan"
+
+# OBLIGATOIRE : Personal Access Token GitHub
+# Créer sur : https://github.com/settings/tokens/new
+# Permissions : repo (read) uniquement
+# Ce token est injecté dans l'instance et JAMAIS loggué en clair
+github_token = "ghp_VOTRE_TOKEN_ICI"
+
+# ── Application ───────────────────────────────────────────────────────────────
+# app_domain = ""  # Laisser vide → utilise l'IP EIP
+
+keycloak_admin_password = "ChangeMoi2025!KC"
+postgres_password       = "ChangeMoi2025!PG"
+minio_root_password     = "ChangeMoi2025!Minio"
+stripe_secret_key       = ""
+
+# ── SMTP ──────────────────────────────────────────────────────────────────────
+smtp_host     = "smtp.gmail.com"
+smtp_port     = 587
+smtp_from     = "noreply@nimbusscan.io"
+smtp_user     = ""
+smtp_password = ""
+
+# ── S3 Logs ───────────────────────────────────────────────────────────────────
+log_retention_days = 90
+log_glacier_days   = 365
