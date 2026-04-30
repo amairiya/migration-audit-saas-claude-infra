@@ -1,117 +1,147 @@
-###############################################################################
-#  NimbusScan — Deploiement EC2 Phase 1 (MVP / Test)
-#
-#  Architecture:
-#    1 x EC2 t3a.xlarge  (4 vCPU / 16 GB RAM)  — docker-compose complet
-#    1 x EIP             (Elastic IP statique)   — frontend accessible
-#    1 x EBS gp3 80 GB   (OS + Docker + donnees)
-#    1 x S3 bucket       (logs quotidiens par conteneur, hierarchie date)
-#    1 x IAM Role EC2    (acces S3 uniquement, least-privilege)
-#    Security Group       (80/443/22/3000/8080 + outbound full)
-#
-#  Dimensionnement pour 2 scans Prowler concurrents:
-#    Services base  : ~2.6 GB RAM  / 2   vCPU
-#    Prowler x2     : ~3.0 GB RAM  / 2   vCPU
-#    OS + Docker    : ~1.0 GB RAM  / 0.5 vCPU
-#    Buffer         : ~0.9 GB RAM
-#    ─────────────────────────────────
-#    TOTAL          : ~7.5 GB RAM  / 4.5 vCPU  -> t3a.xlarge (16GB/4vCPU) OK
-#
-#  Log S3 (timer systemd quotidien 23h55 UTC):
-#    s3://BUCKET/logs/YYYY/MM/DD/HH/CONTAINER_NAME/container.log.gz
-#
-###############################################################################
-
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.6"
   required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.40"
-    }
-    tls = {
-      source  = "hashicorp/tls"
-      version = "~> 4.0"
-    }
-    local = {
-      source  = "hashicorp/local"
-      version = "~> 2.0"
-    }
-    random = {
-      source  = "hashicorp/random"
-      version = "~> 3.0"
-    }
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
   }
 }
 
-###############################################################################
-# PROVIDER
-###############################################################################
+provider "aws" { region = var.aws_region }
 
-provider "aws" {
-  region = var.aws_region
-
-  default_tags {
-    tags = {
-      Project     = "nimbusscan"
-      Environment = var.environment
-      ManagedBy   = "terraform"
-      Owner       = var.owner_email
-    }
-  }
-}
-
-###############################################################################
-# DATA SOURCES
-###############################################################################
-
-# Derniere AMI Ubuntu 24.04 LTS (x86_64)
 data "aws_ami" "ubuntu" {
   most_recent = true
-  owners      = ["099720109477"] # Canonical officiel
-
-  filter {
-    name   = "name"
-    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
-  }
-  filter {
-    name   = "virtualization-type"
-    values = ["hvm"]
-  }
-  filter {
-    name   = "architecture"
-    values = ["x86_64"]
-  }
+  owners      = ["099720109477"]
+  filter { name = "name",                values = ["ubuntu/images/hvm-ssd/ubuntu-*-24.04-amd64-server-*"] }
+  filter { name = "virtualization-type", values = ["hvm"] }
 }
 
-# VPC cible (par defaut si vpc_id vide)
-data "aws_vpc" "target" {
-  default = var.vpc_id == "" ? true : false
-  id      = var.vpc_id != "" ? var.vpc_id : null
+# ── S3 : logs containers + backups postgres ───────────────────────────────────
+resource "aws_s3_bucket" "logs" {
+  bucket        = "${var.project_name}-logs-${random_id.suffix.hex}"
+  force_destroy = true
+  tags          = local.tags
+}
+resource "aws_s3_bucket" "backups" {
+  bucket        = "${var.project_name}-backups-${random_id.suffix.hex}"
+  force_destroy = true
+  tags          = local.tags
+}
+resource "random_id" "suffix" { byte_length = 4 }
+
+resource "aws_s3_bucket_public_access_block" "logs"    { bucket = aws_s3_bucket.logs.id;    block_public_acls = true; block_public_policy = true; ignore_public_acls = true; restrict_public_buckets = true }
+resource "aws_s3_bucket_public_access_block" "backups" { bucket = aws_s3_bucket.backups.id; block_public_acls = true; block_public_policy = true; ignore_public_acls = true; restrict_public_buckets = true }
+
+resource "aws_s3_bucket_lifecycle_configuration" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  rule { id = "expire"; status = "Enabled"; expiration { days = 30 }; filter { prefix = "" } }
+}
+resource "aws_s3_bucket_lifecycle_configuration" "backups" {
+  bucket = aws_s3_bucket.backups.id
+  rule { id = "expire"; status = "Enabled"; expiration { days = 90 }; filter { prefix = "" } }
 }
 
-# Premier subnet public disponible
-data "aws_subnets" "public" {
-  filter {
-    name   = "vpc-id"
-    values = [data.aws_vpc.target.id]
+# ── IAM : EC2 → S3 write only ─────────────────────────────────────────────────
+resource "aws_iam_role" "ec2" {
+  name = "${var.project_name}-ec2-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
+  })
+  tags = local.tags
+}
+resource "aws_iam_role_policy" "s3" {
+  name = "s3-write"
+  role = aws_iam_role.ec2.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:PutObject","s3:GetObject","s3:ListBucket"]
+      Resource = [aws_s3_bucket.logs.arn,"${aws_s3_bucket.logs.arn}/*",aws_s3_bucket.backups.arn,"${aws_s3_bucket.backups.arn}/*"]
+    }]
+  })
+}
+resource "aws_iam_instance_profile" "ec2" {
+  name = "${var.project_name}-ec2-profile"
+  role = aws_iam_role.ec2.name
+}
+
+# ── Security Group ─────────────────────────────────────────────────────────────
+resource "aws_default_vpc" "default" {}
+
+resource "aws_security_group" "nimbusscan" {
+  name   = "${var.project_name}-sg"
+  vpc_id = aws_default_vpc.default.id
+
+  # HTTP public (app via IP directe)
+  ingress { from_port = 80;   to_port = 80;   protocol = "tcp"; cidr_blocks = ["0.0.0.0/0"] }
+
+  # SSH — votre IP seulement
+  ingress { from_port = 22;   to_port = 22;   protocol = "tcp"; cidr_blocks = [var.my_ip] }
+
+  # Keycloak admin — votre IP seulement
+  ingress { from_port = 8080; to_port = 8080; protocol = "tcp"; cidr_blocks = [var.my_ip] }
+
+  # Tout sortant (Prowler → AWS/Azure/GCP APIs)
+  egress { from_port = 0; to_port = 0; protocol = "-1"; cidr_blocks = ["0.0.0.0/0"] }
+
+  tags = local.tags
+}
+
+# ── Elastic IP statique ────────────────────────────────────────────────────────
+resource "aws_eip" "nimbusscan" {
+  domain = "vpc"
+  tags   = merge(local.tags, { Name = "${var.project_name}-eip" })
+}
+resource "aws_eip_association" "nimbusscan" {
+  instance_id   = aws_instance.nimbusscan.id
+  allocation_id = aws_eip.nimbusscan.id
+}
+
+# ── SSH Key ────────────────────────────────────────────────────────────────────
+resource "aws_key_pair" "nimbusscan" {
+  key_name   = "${var.project_name}-key"
+  public_key = var.ssh_public_key
+}
+
+# ── EBS data volume ────────────────────────────────────────────────────────────
+resource "aws_ebs_volume" "data" {
+  availability_zone = aws_instance.nimbusscan.availability_zone
+  size              = 60
+  type              = "gp3"
+  encrypted         = true
+  tags              = merge(local.tags, { Name = "${var.project_name}-data" })
+}
+resource "aws_volume_attachment" "data" {
+  device_name  = "/dev/xvdf"
+  volume_id    = aws_ebs_volume.data.id
+  instance_id  = aws_instance.nimbusscan.id
+}
+
+# ── EC2 ────────────────────────────────────────────────────────────────────────
+resource "aws_instance" "nimbusscan" {
+  ami                    = data.aws_ami.ubuntu.id
+  instance_type          = "c6a.xlarge"
+  key_name               = aws_key_pair.nimbusscan.key_name
+  vpc_security_group_ids = [aws_security_group.nimbusscan.id]
+  iam_instance_profile   = aws_iam_instance_profile.ec2.name
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 20
+    encrypted   = true
   }
-}
 
-data "aws_subnet" "first" {
-  id = tolist(data.aws_subnets.public.ids)[0]
-}
+  user_data = base64encode(templatefile("${path.module}/user_data.sh", {
+    github_repo      = var.github_repo
+    s3_logs          = aws_s3_bucket.logs.bucket
+    s3_backups       = aws_s3_bucket.backups.bucket
+    aws_region       = var.aws_region
+  }))
 
-###############################################################################
-# LOCALS
-###############################################################################
+  tags = merge(local.tags, { Name = var.project_name })
+  lifecycle { ignore_changes = [ami, user_data] }
+}
 
 locals {
-  name_prefix = "nimbusscan-${var.environment}"
-  bucket_name = "${local.name_prefix}-logs-${random_id.suffix.hex}"
-  subnet_id   = data.aws_subnet.first.id
-}
-
-resource "random_id" "suffix" {
-  byte_length = 4
+  tags = { Project = var.project_name, ManagedBy = "terraform" }
 }
